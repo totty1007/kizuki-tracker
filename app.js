@@ -605,6 +605,7 @@
         if (btn.dataset.tab === 'list') renderList();
         if (btn.dataset.tab === 'backup') renderTotalCount();
         if (btn.dataset.tab === 'settings') renderSettingsTab();
+        window.scrollTo(0, 0);
       });
     });
   }
