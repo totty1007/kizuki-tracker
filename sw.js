@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kizuki-tracker-v6';
+const CACHE_NAME = 'kizuki-tracker-v7';
 const ASSETS = [
   './',
   './index.html',

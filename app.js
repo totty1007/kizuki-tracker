@@ -211,7 +211,7 @@
     }
 
     // 連携中フォルダの親フォルダIDを取る。ピッカーを「前回と同じ階層」で
-    // 開くために使う(⑰店舗状況のように深い場所でも開いた瞬間に目的地が並ぶ)。
+    // 開くために使う(4_幹部会議報告書店舗状況のように深い場所でも開いた瞬間に目的地が並ぶ)。
     async function getParentFolderId(token, folderId) {
       try {
         const res = await fetch(
@@ -578,14 +578,16 @@
     if (!idbStorage.available) {
       storageAvailable = false;
       updateWarningBanner();
-      return;
+      return false;
     }
     try {
       await idbStorage.set('entries', entries);
+      return true;
     } catch (e) {
       storageAvailable = false;
       idbStorage.markUnavailable();
       updateWarningBanner();
+      return false;
     }
   }
 
@@ -734,7 +736,12 @@
       content,
     };
     entries.unshift(entry);
-    await saveEntries();
+    const saved = await saveEntries();
+    if (!saved) {
+      // 保存失敗時は入力を消さず、成功トーストも出さない(再入力の手間と誤認を防ぐ)
+      showToast('保存できませんでした。入力は残してあります。画面上部の警告を確認してください');
+      return;
+    }
     contentInput.value = '';
     showToast('記録しました');
   }
