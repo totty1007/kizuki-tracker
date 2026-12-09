@@ -548,12 +548,12 @@
   }
 
   let toastTimer = null;
-  function showToast(message) {
+  function showToast(message, ms) {
     const toast = document.getElementById('toast');
     toast.textContent = message;
     toast.classList.add('show');
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), ms || 2200);
   }
 
   // ---------- Persistence ----------
@@ -719,7 +719,14 @@
     });
   }
 
+  let pendingReload = false;   // 入力中に新しい版が届いたとき、再読込を記録後まで延期する印
+  let submitting = false;   // 記録の送信中。連打による二重登録を防ぐ
+  let entriesReady = false;   // 過去の記録の読み込みが終わったか。終わる前に記録すると、履歴が1件に置き換わるおそれがある
+  const DRAFT_KEY = 'kizuki_content_draft';
+  function saveDraft(v) { try { if (v) localStorage.setItem(DRAFT_KEY, v); else localStorage.removeItem(DRAFT_KEY); } catch (e) { /* 保存できなくても入力は続けられる */ } }
   async function handleSubmit() {
+    if (submitting) return;
+    if (!entriesReady) { showToast('記録を読み込み中です。少し待ってからもう一度押してください', 3000); return; }
     const contentInput = document.getElementById('contentInput');
     const content = contentInput.value.trim();
     if (!content) {
@@ -735,15 +742,28 @@
       status: selectedType === '申し送り' ? selectedStatus : '',
       content,
     };
+    submitting = true;
+    const submitBtn = document.getElementById('submitBtn');
+    if (submitBtn) submitBtn.disabled = true;
+    contentInput.readOnly = true;   // 保存を待つ間に打った文字が、成功後の消去で失われないようにする
     entries.unshift(entry);
-    const saved = await saveEntries();
+    let saved = false;
+    try { saved = await saveEntries(); } finally {
+      submitting = false;
+      contentInput.readOnly = false;
+      if (submitBtn) submitBtn.disabled = false;
+    }
     if (!saved) {
-      // 保存失敗時は入力を消さず、成功トーストも出さない(再入力の手間と誤認を防ぐ)
-      showToast('保存できませんでした。入力は残してあります。画面上部の警告を確認してください');
+      // 保存失敗時は入力を消さず、成功トーストも出さない(再入力の手間と誤認を防ぐ)。一覧に載せた行も取り消す(再度押すと二重登録になるため)
+      entries = entries.filter(e => e.id !== entry.id);
+      renderList(); renderTotalCount();
+      showToast('保存できませんでした。入力は残してあります。画面上部の警告を確認してください', 6000);
       return;
     }
+    saveDraft('');
     contentInput.value = '';
     showToast('記録しました');
+    if (pendingReload) setTimeout(() => window.location.reload(), 1500);   // 入力中に延期した更新を、記録後に行う
   }
 
   // ---------- List tab ----------
@@ -1403,8 +1423,13 @@
     initSettingsTab();
 
     document.getElementById('submitBtn').addEventListener('click', handleSubmit);
+    // 書きかけの文章は端末にも控える(アプリ切替中にOSが終了させても残す)
+    const draftEl = document.getElementById('contentInput');
+    try { const d = localStorage.getItem(DRAFT_KEY); if (d && !draftEl.value) { draftEl.value = d; showToast('書きかけの内容を復元しました'); } } catch (e) { /* 無視 */ }
+    draftEl.addEventListener('input', () => saveDraft(draftEl.value));
 
     await loadEntries();
+    entriesReady = true;
     renderList();
     renderTotalCount();
     await refreshDriveStatus();
@@ -1415,6 +1440,13 @@
       // 新しいService Workerに切り替わったら自動で再読み込みして最新版にする。
       navigator.serviceWorker.addEventListener('controllerchange', () => {
         if (!hadController || reloading) return;
+        // 内容を入力している最中は再読込しない(書きかけの文章が消えるため)。記録し終えてから更新する
+        const typing = document.getElementById('contentInput');
+        if (typing && typing.value.trim()) {
+          pendingReload = true;
+          showToast('新しい版があります。記録し終えると自動で更新します', 4000);
+          return;
+        }
         reloading = true;
         window.location.reload();
       });
@@ -1429,6 +1461,14 @@
             btn.disabled = true;
             try {
               await reg.update();
+              const typingNow = document.getElementById('contentInput');
+              if (typingNow && typingNow.value.trim()) {
+                // 書きかけの文章があるときは読み直さない(記録し終えてから更新する)
+                pendingReload = true;
+                showToast('最新版を確認しました。記録し終えると自動で更新します', 4000);
+                btn.disabled = false;
+                return;
+              }
               showToast('最新版を確認しました。更新があれば自動で再読み込みします');
               // 新版が無い場合でもキャッシュを避けて読み直す。
               setTimeout(() => { if (!reloading) window.location.reload(); }, 1500);
