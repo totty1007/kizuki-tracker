@@ -336,3 +336,5 @@ textarea { resize: vertical; min-height: 100px; line-height: 1.5; }
 .drive-manual .btn-secondary {
   margin-top: 8px;
 }
+
+#driveStatus { white-space: pre-line; }

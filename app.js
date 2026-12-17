@@ -118,6 +118,9 @@
     const CLIENT_ID = '614632344728-nub88bg4gt5ur7phspcqfraprrdgn0ck.apps.googleusercontent.com';
     const API_KEY = 'AIzaSyCbJd8tJxRPRNMDla_2SGEzHArOyerap0M';
     const SCOPE = 'https://www.googleapis.com/auth/drive.file';
+    // 保存先として選ぶべきフォルダ名(PCの 4_幹部会議報告書\店舗状況 に同期されるフォルダ)。
+    // 「第6エリア」などエリアフォルダは、この中にアプリが自動で作る。
+    const EXPECTED_BASE = '店舗状況';
 
     let tokenClient = null;
     let accessToken = null;
@@ -177,7 +180,12 @@
 
     function requestToken(interactive) {
       return new Promise((resolve, reject) => {
+        // ユーザー操作外のポップアップがブロックされると応答が返らず「保存中」で固まる。
+        // 15秒で諦めて auth-failed として扱う(失敗は画面に出す)。
+        const timer = setTimeout(() => reject({ error: 'timeout' }), 15000);
+        tokenClient.error_callback = () => { clearTimeout(timer); reject({ error: 'popup' }); };
         tokenClient.callback = (resp) => {
+          clearTimeout(timer);
           if (resp.error) { reject(resp); return; }
           accessToken = resp.access_token;
           tokenExpiresAt = Date.now() + (resp.expires_in - 60) * 1000;
@@ -285,11 +293,18 @@
       } catch (e) { /* 失効に失敗しても次回の認証には影響しない */ }
     }
 
-    async function connect() {
+    async function connect(areaName, confirmFn) {
       // 保存先変更のたびにアカウント選択からやり直す(アカウント誤りの修正用)。
       dropToken();
       const folder = await pickFolder();
       if (!folder) return null;
+      // 想定外のフォルダ(特にエリア名と同名=二重フォルダの元)は確認を挟む。
+      if (confirmFn && folder.name !== EXPECTED_BASE) {
+        const warn = folder.name === areaName
+          ? `「${folder.name}」を選びました。保存先は1つ上の「${EXPECTED_BASE}」を選ぶのが正しいです。\nこのフォルダ(「${folder.name}」)の直下にそのまま保存してよいですか？`
+          : `「${EXPECTED_BASE}」ではなく「${folder.name}」を選びました。\nPCに同期されない場所だと、出力してもPCに届きません。「${folder.name}」でよいですか？`;
+        if (!(await confirmFn(warn))) return { cancelled: true };
+      }
       await saveFolder(folder.id, folder.name);
       return folder;
     }
@@ -390,7 +405,22 @@
     }
 
     async function uploadWithToken(token, folderId, blob, filename, mimeType) {
-      const metadata = { name: filename, parents: [folderId] };
+      // 同名ファイルが既にあれば上書き更新する((1)(2)の重複ファイルを作らない)。
+      let existingId = null;
+      try {
+        const q = `'${folderId}' in parents and name = '${escapeForDriveQuery(filename)}' and trashed = false`;
+        const lr = await fetch(
+          `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)&spaces=drive`,
+          { headers: { Authorization: 'Bearer ' + token } }
+        );
+        if (lr.ok) {
+          const ld = await lr.json();
+          if (ld.files && ld.files.length > 0) existingId = ld.files[0].id;
+        } else if (lr.status === 401) {
+          return lr;
+        }
+      } catch (e) { /* 検索に失敗したら新規作成で続行 */ }
+      const metadata = existingId ? { name: filename } : { name: filename, parents: [folderId] };
       const boundary = 'kizuki_tracker_boundary_314159265358979';
       const base64Data = arrayBufferToBase64(await blob.arrayBuffer());
       const body =
@@ -403,8 +433,11 @@
         base64Data + '\r\n' +
         `--${boundary}--`;
 
-      return fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-        method: 'POST',
+      const url = existingId
+        ? `https://www.googleapis.com/upload/drive/v3/files/${existingId}?uploadType=multipart&fields=id,name`
+        : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name';
+      return fetch(url, {
+        method: existingId ? 'PATCH' : 'POST',
         headers: {
           Authorization: 'Bearer ' + token,
           'Content-Type': `multipart/related; boundary=${boundary}`,
@@ -478,36 +511,52 @@
       try {
         token = await getToken(false);
       } catch (e) {
-        return { ok: false, reason: 'auth-failed' };
+        // 自動取得に失敗したら、ボタン操作の直後なので対話式で取り直す
+        try { token = await getToken(true); } catch (e2) { return { ok: false, reason: 'auth-failed' }; }
       }
 
       try {
         let targetFolderId = folder.id;
         let targetLabel = folder.name;
-        if (areaName) {
+        let fellBack = false;
+        // 連携フォルダがエリア名と同名なら、その中にさらに同名フォルダを作らず直下へ保存する(二重ネスト防止)。
+        if (areaName && folder.name !== areaName) {
           try {
             targetFolderId = await findOrCreateAreaFolder(token, folder.id, areaName);
             targetLabel = `${folder.name}/${areaName}`;
           } catch (e) {
             // サブフォルダの作成/検索に失敗した場合は、連携フォルダ直下へフォールバック
-            // (アップロード自体を失敗させて記録データを失うことがないようにする)
+            // (アップロード自体を失敗させて記録データを失うことがないようにする)。呼び出し側で警告表示する。
             targetFolderId = folder.id;
             targetLabel = folder.name;
+            fellBack = true;
           }
         }
 
         let res = await uploadWithToken(token, targetFolderId, blob, filename, mimeType);
         if (!res.ok && res.status === 401) {
-          token = await getToken(true);
+          // 失効済みトークンを使い回さないよう破棄してから取り直す
+          accessToken = null;
+          tokenExpiresAt = 0;
+          try { token = await getToken(true); } catch (e) { return { ok: false, reason: 'auth-failed' }; }
           res = await uploadWithToken(token, targetFolderId, blob, filename, mimeType);
         }
-        return res.ok ? { ok: true, folderName: targetLabel } : { ok: false, reason: 'upload-failed' };
+        if (!res.ok) {
+          if (res.status === 404 || res.status === 403) {
+            areaFolderPromiseCache.clear();
+            return { ok: false, reason: 'folder-gone' };
+          }
+          return { ok: false, reason: 'upload-failed' };
+        }
+        let saved = null;
+        try { saved = await res.json(); } catch (e) { /* 応答が読めなくても保存自体は成功 */ }
+        return { ok: true, folderName: targetLabel, fellBack, savedName: saved && saved.name };
       } catch (e) {
         return { ok: false, reason: 'network-error' };
       }
     }
 
-    return { connect, connectByFolderId, disconnect, getFolderInfo, upload };
+    return { connect, connectByFolderId, disconnect, getFolderInfo, upload, EXPECTED_BASE };
   })();
 
   // ブラウザによるストレージの自動削除(iOS Safari の数日ルール、容量逼迫時の退避など)を
@@ -947,12 +996,27 @@
     return wb;
   }
 
+  let exporting = false;
   async function exportExcel(rangeStart, rangeEnd, filePrefix) {
+    if (exporting) return; // 連打による二重出力を防ぐ
     const wb = buildWorkbook(rangeStart, rangeEnd);
     if (!wb) {
       showToast('この期間のデータがありません');
       return;
     }
+    exporting = true;
+    const btns = ['weeklyExportBtn', 'rangeExportBtn'].map(id => document.getElementById(id));
+    const labels = btns.map(b => b.textContent);
+    btns.forEach(b => { b.disabled = true; b.textContent = '保存中…'; });
+    try {
+      await exportExcelInner(wb, rangeStart, rangeEnd, filePrefix);
+    } finally {
+      btns.forEach((b, i) => { b.disabled = false; b.textContent = labels[i]; });
+      exporting = false;
+    }
+  }
+
+  async function exportExcelInner(wb, rangeStart, rangeEnd, filePrefix) {
     const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
     const blob = new Blob([wbout], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     const filename = `${filePrefix}まとめ_${sanitizeForFilename(currentArea)}_${formatYYYYMMDD(rangeStart)}-${formatYYYYMMDD(rangeEnd)}.xlsx`;
@@ -977,7 +1041,11 @@
         return;
       }
       const start = new Date(startVal + 'T00:00:00');
-      const end = new Date(endVal + 'T23:59:59');
+      const end = new Date(endVal + 'T23:59:59.999');
+      if (start > end) {
+        showToast('開始日が終了日より後になっています');
+        return;
+      }
       exportExcel(start, end, '期間');
     });
   }
@@ -1099,8 +1167,22 @@
   async function saveExportFile(blob, filename, mimeType) {
     const result = await driveSync.upload(blob, filename, mimeType, currentArea);
     if (result.ok) {
-      showToast(`「${result.folderName}」に自動保存しました`);
+      const name = result.savedName || filename;
+      if (result.fellBack) {
+        showToast(`⚠ エリアフォルダを作れず「${result.folderName}」の直下に保存しました: ${name}`, 8000);
+      } else {
+        showToast(`「${result.folderName}」に保存しました: ${name}`, 6000);
+      }
       return;
+    }
+    if (result.reason !== 'not-configured') {
+      const why = {
+        'auth-failed': 'Googleの認証に失敗(再ログインが必要)',
+        'network-error': '通信に失敗',
+        'upload-failed': 'Driveへの保存に失敗',
+        'folder-gone': '保存先フォルダが見つからない/権限なし(連携を選び直してください)',
+      }[result.reason] || 'Drive保存に失敗';
+      showToast(`⚠ PC(Drive)には届いていません: ${why}。端末側に保存します`, 8000);
     }
     await shareOrDownload(blob, filename, mimeType);
   }
@@ -1112,9 +1194,12 @@
     const disconnectBtn = document.getElementById('driveDisconnectBtn');
     const folder = await driveSync.getFolderInfo();
     if (folder) {
-      statusEl.textContent = `連携中: 「${folder.name}」フォルダ内の「${currentArea}」フォルダへ自動保存されます(なければ自動作成)`;
+      const base = driveSync.EXPECTED_BASE;
+      const finalPath = folder.name === currentArea ? folder.name : `${folder.name} ＞ ${currentArea}(自動作成)`;
+      statusEl.textContent = `保存先: ${finalPath}`
+        + (folder.name === base || folder.name === currentArea ? '' : `\n⚠ 通常は「${base}」を選びます。PCに同期されない場所だと、出力してもPCに届きません。`);
       // 連携が切れたときの復旧キーになるので、フォルダIDは常に見える場所に出しておく。
-      idEl.textContent = `保存先フォルダID: ${folder.id}`;
+      idEl.textContent = `復旧用ID(通常は不要): ${folder.id}`;
       idEl.style.display = 'block';
       connectBtn.textContent = '保存先フォルダを変更する';
       disconnectBtn.style.display = 'block';
@@ -1122,10 +1207,10 @@
         showToast('連携情報が消えていたため、控えから自動復元しました');
       }
     } else {
-      statusEl.textContent = '未連携です。連携すると、Excel/CSV出力時に選んだフォルダ内の「エリア名」フォルダへ自動アップロードされます(エリアフォルダは自動作成)。';
+      statusEl.textContent = `未連携です。「連携する」で選ぶのは「${driveSync.EXPECTED_BASE}」フォルダ(1つ上の階層)。「${currentArea}」などのエリアフォルダはアプリが自動で作ります。`;
       idEl.textContent = '';
       idEl.style.display = 'none';
-      connectBtn.textContent = 'Googleドライブと連携する(保存先フォルダを選択)';
+      connectBtn.textContent = '保存先を選んで連携';
       disconnectBtn.style.display = 'none';
     }
   }
@@ -1134,21 +1219,23 @@
     'invalid-id': 'フォルダIDの形式が正しくありません',
     'auth-failed': 'Googleの認証に失敗しました',
     'network-error': '通信に失敗しました。電波状況を確認してください',
-    'no-access': 'そのフォルダにアクセスできませんでした。「保存先フォルダを選択」から選び直してください',
+    'no-access': 'このアプリで選んだことがないフォルダはIDでは使えません。上の「保存先を選んで連携」から選んでください',
     'not-a-folder': 'フォルダではありません。フォルダのIDを指定してください',
   };
 
   function initDriveTab() {
     document.getElementById('driveConnectBtn').addEventListener('click', async () => {
       try {
-        const folder = await driveSync.connect();
-        if (folder) showToast(`「${folder.name}」と連携しました`);
+        const folder = await driveSync.connect(currentArea, async (msg) => window.confirm(msg));
+        if (folder && folder.cancelled) showToast('連携を中止しました。選び直してください');
+        else if (folder) showToast(`「${folder.name}」と連携しました`);
       } catch (e) {
         showToast('連携に失敗しました。もう一度お試しください');
       }
       await refreshDriveStatus();
     });
     document.getElementById('driveDisconnectBtn').addEventListener('click', async () => {
+      if (!window.confirm('連携を解除します。出力はPC(Drive)に届かなくなり、再度「保存先を選んで連携」が必要です。解除しますか？')) return;
       await driveSync.disconnect();
       showToast('連携を解除しました');
       await refreshDriveStatus();
